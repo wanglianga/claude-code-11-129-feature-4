@@ -56,6 +56,46 @@ export function validateLinkParams(rate: number, prop: number): string | null {
   return null;
 }
 
+/** 校验主机分片/重组配置（MTU、结构、逻辑容量、超时） */
+export function validateFragConfig(h: {
+  mtu: number;
+  fragStrategy: string;
+  fragCapacityBytes: number;
+  fragTimeoutMs: number;
+}): string | null {
+  if (!Number.isInteger(h.mtu) || h.mtu < 21) return '出口 MTU 必须为 ≥21 的整数（20B 教学头 + 至少 1B 载荷）';
+  if (h.fragStrategy !== 'slot' && h.fragStrategy !== 'sparse') return '重组结构必须为 slot 或 sparse';
+  if (!Number.isInteger(h.fragCapacityBytes) || h.fragCapacityBytes <= 0)
+    return '重组逻辑容量必须为正整数字节';
+  if (!Number.isInteger(h.fragTimeoutMs) || h.fragTimeoutMs <= 0) return '重组超时必须为正整数毫秒';
+  return null;
+}
+
+/** 校验发报文输入：目的（单播）、会话代号、非空载荷、预算 */
+export function validateMessageInput(input: {
+  dst: string;
+  session: number;
+  content: number[];
+  budget: number;
+}): { ok: true; dst: MacAddress } | { ok: false; error: string } {
+  const raw = input.dst.trim().toLowerCase();
+  if (raw === BROADCAST_MAC) {
+    return { ok: false, error: '分片报文的目的必须是具体主机（广播报文不参与重组教学）' };
+  }
+  const dstNorm = normalizeMac(raw);
+  if (!dstNorm.ok) return { ok: false, error: dstNorm.error };
+  if (!Number.isInteger(input.session) || input.session < 0) {
+    return { ok: false, error: '会话代号必须为非负整数' };
+  }
+  if (!Array.isArray(input.content) || input.content.length === 0) {
+    return { ok: false, error: '有效载荷必须为非空字节序列' };
+  }
+  if (!Number.isInteger(input.budget) || input.budget < 0) {
+    return { ok: false, error: '转发预算必须为非负整数' };
+  }
+  return { ok: true, dst: dstNorm.mac };
+}
+
 /** 序列化占用的整数毫秒：ceil(载荷字节数 / 每毫秒速率) */
 export function serializationMs(payloadBytes: number, rateBytesPerMs: number): number {
   return Math.ceil(payloadBytes / rateBytesPerMs);
@@ -73,6 +113,8 @@ export function validateTopology(devices: DeviceConfig[], links: LinkConfig[]): 
       if (!mac.ok) return `主机 ${d.name}：${mac.error}`;
       if (macs.has(mac.mac)) return `MAC 地址重复：${mac.mac}`;
       macs.add(mac.mac);
+      const fragErr = validateFragConfig(d);
+      if (fragErr) return `主机 ${d.name}：${fragErr}`;
     } else {
       if (!Number.isInteger(d.portCount) || d.portCount <= 0) return `交换机 ${d.name} 端口数必须为正整数`;
       if (!Number.isInteger(d.bufferCapacity) || d.bufferCapacity <= 0)

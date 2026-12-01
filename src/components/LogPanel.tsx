@@ -19,15 +19,25 @@ const KIND_LABEL: Record<LogKind, { text: string; cls: string }> = {
   deliver: { text: '交付主机', cls: 'log-deliver' },
   'link-down': { text: '拔线', cls: 'log-link' },
   'link-up': { text: '重插', cls: 'log-link' },
+  'frag-send': { text: '分片发出', cls: 'log-fragsend' },
+  'frag-accept': { text: '分片接纳', cls: 'log-frag' },
+  'frag-dup': { text: '重复片', cls: 'log-fragdup' },
+  'frag-deliver': { text: '报文交付', cls: 'log-deliver' },
+  'frag-conflict': { text: '冲突清退', cls: 'log-drop' },
+  'frag-timeout': { text: '重组超时', cls: 'log-age' },
+  'frag-reject': { text: '容量拒绝', cls: 'log-drop' },
+  'frag-invalid': { text: '非法分片', cls: 'log-drop' },
+  'frag-tomb': { text: '墓碑拦截', cls: 'log-fragdup' },
 };
 
-const FILTERS: { id: LogKind | 'all' | 'drop'; label: string }[] = [
+const FILTERS: { id: LogKind | 'all' | 'drop' | 'frag'; label: string }[] = [
   { id: 'all', label: '全部' },
   { id: 'send', label: '发送' },
   { id: 'flood', label: '洪泛/单播' },
   { id: 'learn', label: '学习/老化' },
   { id: 'drop', label: '丢弃' },
   { id: 'deliver', label: '交付' },
+  { id: 'frag', label: '分片/重组' },
 ];
 
 export function LogPanel() {
@@ -37,7 +47,7 @@ export function LogPanel() {
   const hops = project.hops;
   const devices = project.devices;
   const tracked = useLab((s) => s.trackedFrameNo);
-  const [filter, setFilter] = useState<LogKind | 'all' | 'drop'>('all');
+  const [filter, setFilter] = useState<LogKind | 'all' | 'drop' | 'frag'>('all');
   const { setTrackedFrame } = useLab.getState();
 
   const deviceName = (id?: string) => devices.find((d) => d.id === id)?.name ?? id ?? '';
@@ -46,6 +56,7 @@ export function LogPanel() {
     const all = logs.slice(-400);
     if (filter === 'all') return all;
     if (filter === 'drop') return all.filter((l) => l.kind.startsWith('drop'));
+    if (filter === 'frag') return all.filter((l) => l.kind.startsWith('frag'));
     if (filter === 'flood') return all.filter((l) => l.kind === 'flood' || l.kind === 'unicast');
     if (filter === 'learn') return all.filter((l) => l.kind === 'learn' || l.kind === 'move' || l.kind === 'age');
     return all.filter((l) => l.kind === filter);

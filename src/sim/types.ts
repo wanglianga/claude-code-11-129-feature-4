@@ -12,6 +12,9 @@ export type MacAddress = string;
 
 export const BROADCAST_MAC: MacAddress = 'ff:ff:ff:ff:ff:ff';
 
+/** 重组缓冲结构选择：整槽预留（按总长占满槽位）或稀疏区段（只存已收不相交区段） */
+export type FragStrategy = 'slot' | 'sparse';
+
 export interface HostConfig {
   kind: 'host';
   id: string;
@@ -19,6 +22,14 @@ export interface HostConfig {
   mac: MacAddress;
   x: number;
   y: number;
+  /** 出口 MTU（字节）：教学分片头 20B + 本片字节，整帧不得超过该值 */
+  mtu: number;
+  /** 新接纳报文使用的重组缓冲结构（进行中的报文保留各自结构） */
+  fragStrategy: FragStrategy;
+  /** 重组逻辑容量上限（字节）：按已接纳报文的声明总长计，不因稀疏实现放宽 */
+  fragCapacityBytes: number;
+  /** 重组超时（毫秒）：从首片到达起算，重复片不延期 */
+  fragTimeoutMs: number;
 }
 
 export interface SwitchConfig {
@@ -56,19 +67,40 @@ export interface LinkConfig {
   connected: boolean;
 }
 
+/**
+ * 教学分片头（20 字节，虚构）：承载在二层帧中的分片报文头。
+ * 接收键 = 源 + 目的 + 会话代号 + 报文号。
+ */
+export interface FragHeader {
+  /** 会话代号：同一发送主机同一会话内报文号唯一；墓碑保留到会话结束（重置运行态） */
+  session: number;
+  /** 本次会话唯一报文号（发送方按会话自增分配） */
+  msgId: number;
+  /** 报文总长（字节）；最后片不得擅自修改先前已声明的总长 */
+  totalLen: number;
+  /** 本片在报文中的字节偏移，必须为 8 的倍数 */
+  offset: number;
+  /** 本片长度（字节），必须为正；非尾片还须为 8 的正整数倍 */
+  fragLen: number;
+  /** 本片实际字节，长度必须与 fragLen 一致（“字段范围与接收字节数一致”） */
+  data: number[];
+}
+
 /** 教学帧（虚构，非标准以太帧的完整实现，仅保留二层教学所需字段） */
 export interface Frame {
   /** 本次实验唯一编号 */
   frameNo: number;
   src: MacAddress;
   dst: MacAddress;
-  /** 有效载荷字节数，必须为正整数 */
+  /** 有效载荷字节数，必须为正整数；承载分片时 = 20B 教学头 + 本片字节 */
   payloadBytes: number;
   /**
    * 转发预算：教学专用字段，标准以太帧中不存在。
    * 交换机收到预算为 0 的帧即丢弃；否则所有转发副本统一减 1。
    */
   budget: number;
+  /** 承载教学分片时存在；普通帧为 undefined */
+  frag?: FragHeader;
 }
 
 /** 一条学习表项 */
@@ -120,11 +152,92 @@ export interface SwitchRuntime {
   transmitting: ({ copyId: string; frame: Frame; outPort: number; finishAt: number } | null)[];
 }
 
+/** 重组进行中的报文：整槽结构按总长预留全部槽位（头尾两片也占整块空间） */
+export interface ReassemblySlotEntry {
+  strategy: 'slot';
+  key: string;
+  src: MacAddress;
+  dst: MacAddress;
+  session: number;
+  msgId: number;
+  totalLen: number;
+  /** 首片到达时刻（超时基准，重复片不刷新） */
+  firstAt: number;
+  /** 截止时刻 = firstAt + 超时寿命；暂停/恢复保留原截止时刻 */
+  deadline: number;
+  /** 完整字节槽：null 为未收空洞；结构内存占用 = totalLen */
+  slots: (number | null)[];
+  /** 已覆盖字节数（去重后）；等于 totalLen 时交付 */
+  receivedBytes: number;
+}
+
+/** 稀疏表达的一条已收不相交区段 [start, end) */
+export interface ReassemblySegment {
+  start: number;
+  end: number;
+  data: number[];
+}
+
+/** 重组进行中的报文：稀疏结构只保存已收到的不相交区段（省空洞，需区段合并与重叠比较） */
+export interface ReassemblySparseEntry {
+  strategy: 'sparse';
+  key: string;
+  src: MacAddress;
+  dst: MacAddress;
+  session: number;
+  msgId: number;
+  totalLen: number;
+  firstAt: number;
+  deadline: number;
+  /** 已收不相交区段，按 start 升序；结构内存占用 = Σ(end-start) */
+  segments: ReassemblySegment[];
+  receivedBytes: number;
+}
+
+export type ReassemblyEntry = ReassemblySlotEntry | ReassemblySparseEntry;
+
+/** 墓碑 / 完成记录：仅保留身份（键与结局），保留到会话结束（重置运行态） */
+export interface FragTombstone {
+  key: string;
+  src: MacAddress;
+  dst: MacAddress;
+  session: number;
+  msgId: number;
+  /** delivered=完成记录（去重）；conflict/timeout=失败墓碑（迟到片不得再拼成） */
+  outcome: 'delivered' | 'conflict' | 'timeout';
+  at: number;
+}
+
+/** 主机重组缓冲运行态：逻辑容量按已接纳报文总长计，两种结构同一上限 */
+export interface ReassemblerState {
+  entries: ReassemblyEntry[];
+  tombstones: FragTombstone[];
+  /** 已接纳报文声明总长之和（逻辑容量占用）；交付/冲突/超时立即释放 */
+  usedBytes: number;
+}
+
+/** 已交付应用的完整报文（应用只见一次） */
+export interface ReceivedMessage {
+  src: MacAddress;
+  dst: MacAddress;
+  session: number;
+  msgId: number;
+  totalLen: number;
+  at: number;
+  content: number[];
+}
+
 export interface HostRuntime {
   /** 主机已完整收到的帧记录（用于界面展示与测试断言） */
   received: { frame: Frame; at: number; fromPort: number }[];
   /** 主机网卡出口占用到的时刻：单网卡 FIFO，同主机连发帧依次序列化 */
   linkBusyUntil: number;
+  /** 重组完成并交付应用的报文档案 */
+  receivedMessages: ReceivedMessage[];
+  /** 分片重组缓冲（进行中条目 + 墓碑） */
+  reassembler: ReassemblerState;
+  /** 各会话代号下一个可用报文号（本次会话唯一） */
+  msgSeq: Record<string, number>;
 }
 
 /** 日志事件种类 */
@@ -144,7 +257,16 @@ export type LogKind =
   | 'age'         // 学习项老化
   | 'deliver'     // 帧交付主机
   | 'link-down'   // 拔线，在途帧丢弃
-  | 'link-up';    // 重插（不复活在途帧）
+  | 'link-up'     // 重插（不复活在途帧）
+  | 'frag-send'    // 主机发出一个教学分片
+  | 'frag-accept'  // 分片被接纳，覆盖新增字节
+  | 'frag-dup'     // 完全重复的分片（去重，不刷新超时）
+  | 'frag-deliver' // 报文重组完成，交付应用（仅一次）
+  | 'frag-conflict'// 重叠字节矛盾，整份报文标冲突并清退
+  | 'frag-timeout' // 重组超时清退（自首片到达起算）
+  | 'frag-reject'  // 重组逻辑容量不足，拒绝接纳新报文
+  | 'frag-invalid' // 分片头字段非法 / 与接收字节数不一致，丢弃
+  | 'frag-tomb';   // 迟到片命中墓碑（已完成或已失败的键），丢弃
 
 export interface LogEvent {
   /** 事件序号（暂停/恢复后保持连续） */

@@ -165,6 +165,35 @@ html, body, #root {
 .empty { color: var(--text-dim); font-size: 11px; padding: 6px; text-align: center; }
 .overview-card { background: var(--bg-panel-2); border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; }
 
+/* ---------- 教学分片 / 重组 ---------- */
+.check-row { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text); }
+.hint-bad { color: #fecaca; background: #3f1d1d; }
+.msg-preview { color: #a7f3d0; word-break: break-all; }
+.frag-entry {
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+  background: var(--bg-panel-2); display: flex; flex-direction: column; gap: 4px;
+}
+.frag-entry-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
+.frag-entry-head .mono { margin-left: auto; color: var(--warn); }
+.frag-entry-sub { color: var(--text-dim); font-size: 10.5px; }
+.cov-bar {
+  position: relative; height: 10px; border-radius: 4px; overflow: hidden;
+  background: repeating-linear-gradient(45deg, #17233a, #17233a 4px, #101a2c 4px, #101a2c 8px);
+  border: 1px solid var(--border);
+}
+.cov-fill { position: absolute; top: 0; bottom: 0; background: linear-gradient(90deg, #0ea5e9, #34d399); }
+.tomb-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.tomb-chip {
+  font-size: 10px; border-radius: 4px; padding: 2px 6px; font-family: Consolas, monospace;
+  background: #1f2d44; color: var(--text-dim); border: 1px solid var(--border);
+}
+.tomb-delivered { background: #065f46; color: #a7f3d0; border-color: #059669; }
+.tomb-conflict { background: #7f1d1d; color: #fecaca; border-color: #b91c1c; }
+.tomb-timeout { background: #44403c; color: #d6d3d1; border-color: #57534e; }
+.log-fragsend { background: #0c4a6e; color: #7dd3fc; }
+.log-frag { background: #134e4a; color: #5eead4; }
+.log-fragdup { background: #3b3a1f; color: #fde68a; }
+
 /* ---------- 底部日志 / 逐跳 ---------- */
 .bottom-panel {
   height: 268px;

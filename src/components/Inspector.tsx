@@ -1,5 +1,7 @@
+import { useMemo, useState } from 'react';
 import { useLab } from '../state/labStore';
-import { HostConfig, LinkConfig, SwitchConfig } from '../sim/types';
+import { FragStrategy, HostConfig, LinkConfig, ReassemblyEntry, SwitchConfig } from '../sim/types';
+import { coverageRuns, planFragments, structMemoryBytes } from '../sim/fragment';
 import { serializationMs } from '../sim/validation';
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
@@ -9,6 +11,12 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
       {children}
     </label>
   );
+}
+
+const textDecoder = new TextDecoder();
+function decodePreview(content: number[]): string {
+  const s = textDecoder.decode(new Uint8Array(content));
+  return s.length > 40 ? `${s.slice(0, 40)}…` : s;
 }
 
 function HostInspector({ host }: { host: HostConfig }) {
@@ -28,8 +36,74 @@ function HostInspector({ host }: { host: HostConfig }) {
         />
       </Field>
       <div className="hint">主机只有一块网卡（端口 0），连发帧按 FIFO 依次序列化。</div>
+
+      <div className="section-title">分片 / 重组配置</div>
+      <div className="field-row">
+        <Field label="出口 MTU（含 20B 教学头）">
+          <input
+            className="input"
+            type="number"
+            min={21}
+            step={1}
+            defaultValue={host.mtu}
+            onBlur={(e) => updateHost(host.id, { mtu: Number(e.target.value) })}
+          />
+        </Field>
+        <Field label="重组结构（新接纳报文）">
+          <select
+            className="select"
+            value={host.fragStrategy}
+            onChange={(e) => updateHost(host.id, { fragStrategy: e.target.value as FragStrategy })}
+          >
+            <option value="slot">整槽预留（按总长占位）</option>
+            <option value="sparse">稀疏区段（只存已收）</option>
+          </select>
+        </Field>
+      </div>
+      <div className="field-row">
+        <Field label="重组逻辑容量（B）">
+          <input
+            className="input"
+            type="number"
+            min={1}
+            step={1}
+            defaultValue={host.fragCapacityBytes}
+            onBlur={(e) => updateHost(host.id, { fragCapacityBytes: Number(e.target.value) })}
+          />
+        </Field>
+        <Field label="重组超时（ms，首片起算）">
+          <input
+            className="input"
+            type="number"
+            min={1}
+            step={1}
+            defaultValue={host.fragTimeoutMs}
+            onBlur={(e) => updateHost(host.id, { fragTimeoutMs: Number(e.target.value) })}
+          />
+        </Field>
+      </div>
+      <div className="hint">
+        单片容量 = MTU − 20B 教学头；非尾片为不超过容量的最大 8 倍数，偏移均为 8 的倍数。
+        逻辑容量按已接纳报文声明总长计，两种结构同一上限；墓碑保留到「重置运行态」（会话结束）。
+      </div>
+
+      <SendMessageForm host={host} />
+      <ReassemblyPanel host={host} />
+
+      <div className="section-title">接收报文档案（{rt?.receivedMessages.length ?? 0}）</div>
+      <div className="recv-list">
+        {(rt?.receivedMessages ?? []).slice(-6).reverse().map((m, i) => (
+          <div key={i} className="recv-item">
+            <span className="mono">t={m.at}ms · 会话{m.session}/#{m.msgId} · {m.totalLen}B</span>
+            <span>自 {m.src}</span>
+            <span className="mono msg-preview">「{decodePreview(m.content)}」</span>
+          </div>
+        ))}
+        {(!rt || rt.receivedMessages.length === 0) && <div className="empty">尚未重组出完整报文</div>}
+      </div>
+
       <SendForm hostId={host.id} mac={host.mac} onSend={sendFrame} />
-      <div className="section-title">本机接收档案（{rt?.received.length ?? 0}）</div>
+      <div className="section-title">本机接收帧档案（{rt?.received.length ?? 0}）</div>
       <div className="recv-list">
         {(rt?.received ?? []).slice(-8).reverse().map((r, i) => (
           <div key={i} className="recv-item">
@@ -39,6 +113,133 @@ function HostInspector({ host }: { host: HostConfig }) {
           </div>
         ))}
         {(!rt || rt.received.length === 0) && <div className="empty">尚未完整收到任何帧</div>}
+      </div>
+    </div>
+  );
+}
+
+/** 发分片报文表单：实时显示分片计划或 MTU 拒绝原因 */
+function SendMessageForm({ host }: { host: HostConfig }) {
+  const { sendMessage } = useLab.getState();
+  const project = useLab((s) => s.project);
+  const [text, setText] = useState('');
+  const [reverse, setReverse] = useState(false);
+  const others = project.devices.filter((d) => d.kind === 'host' && d.id !== host.id) as HostConfig[];
+  const byteLen = useMemo(() => new TextEncoder().encode(text).length, [text]);
+  const plan = byteLen > 0 ? planFragments(byteLen, host.mtu) : null;
+  return (
+    <form
+      className="send-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        const fd = new FormData(e.currentTarget);
+        const dst = String(fd.get('msg-dst') || '');
+        const session = Number(fd.get('msg-session'));
+        const budget = Number(fd.get('msg-budget'));
+        sendMessage(host.id, dst, session, text, budget, reverse);
+      }}
+    >
+      <div className="section-title">发分片报文（教学分片）</div>
+      <Field label="目的 MAC（单播）">
+        <input className="input mono" name="msg-dst" list="msg-mac-list" placeholder="02:00:.." required />
+      </Field>
+      <datalist id="msg-mac-list">
+        {others.map((h) => (
+          <option key={h.id} value={h.mac}>
+            {h.name}
+          </option>
+        ))}
+      </datalist>
+      <div className="field-row">
+        <Field label="会话代号">
+          <input className="input" name="msg-session" type="number" min={0} step={1} defaultValue={1} required />
+        </Field>
+        <Field label="转发预算">
+          <input className="input" name="msg-budget" type="number" min={0} step={1} defaultValue={8} required />
+        </Field>
+      </div>
+      <Field label={`报文内容（UTF-8，${byteLen} 字节）`}>
+        <input
+          className="input"
+          name="msg-text"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder="例如 25 个 ASCII 字符"
+          required
+        />
+      </Field>
+      <label className="check-row">
+        <input type="checkbox" name="msg-reverse" checked={reverse} onChange={(e) => setReverse(e.target.checked)} />
+        乱序发送（尾片先行，验证接收端先见尾片再见头片）
+      </label>
+      {plan &&
+        (plan.ok ? (
+          <div className="hint">
+            分片计划：单片容量 {plan.capacity}B → {plan.chunks.length} 片（{plan.chunks.join(' + ')}），
+            报文号按会话自动分配。
+          </div>
+        ) : (
+          <div className="hint hint-bad">{plan.error}</div>
+        ))}
+      <button className="btn btn-primary btn-block" type="submit" disabled={byteLen === 0 || (plan !== null && !plan.ok)}>
+        发送报文
+      </button>
+    </form>
+  );
+}
+
+/** 重组缓冲实况：进行中条目（含覆盖条）与墓碑/完成记录 */
+function ReassemblyPanel({ host }: { host: HostConfig }) {
+  const project = useLab((s) => s.project);
+  const rt = project.hostRuntime[host.id];
+  const rea = rt?.reassembler;
+  if (!rea) return null;
+  const structBytes = rea.entries.reduce((acc, e) => acc + structMemoryBytes(e), 0);
+  return (
+    <>
+      <div className="section-title">
+        重组缓冲（逻辑 {rea.usedBytes}/{host.fragCapacityBytes}B · 结构内存 {structBytes}B）
+      </div>
+      {rea.entries.map((e) => (
+        <EntryCard key={e.key} entry={e} />
+      ))}
+      {rea.entries.length === 0 && <div className="empty">无进行中的报文</div>}
+      <div className="section-title">墓碑 / 完成记录（{rea.tombstones.length}，仅身份，保留到会话结束）</div>
+      <div className="tomb-list">
+        {rea.tombstones.slice(-8).reverse().map((t, i) => (
+          <span key={i} className={`tomb-chip tomb-${t.outcome}`} title={`${t.src} → ${t.dst}`}>
+            会话{t.session}/#{t.msgId} {t.outcome === 'delivered' ? '已交付' : t.outcome === 'conflict' ? '冲突' : '超时'} · t={t.at}
+          </span>
+        ))}
+        {rea.tombstones.length === 0 && <div className="empty">暂无墓碑</div>}
+      </div>
+    </>
+  );
+}
+
+function EntryCard({ entry }: { entry: ReassemblyEntry }) {
+  const runs = coverageRuns(entry);
+  return (
+    <div className="frag-entry">
+      <div className="frag-entry-head">
+        <b>会话{entry.session}/#{entry.msgId}</b>
+        <span className="tag">{entry.strategy === 'slot' ? '整槽' : '稀疏'}</span>
+        <span className="mono">
+          {entry.receivedBytes}/{entry.totalLen}B
+        </span>
+      </div>
+      <div className="cov-bar" title={runs.map(([s, e]) => `[${s},${e})`).join(' ')}>
+        {runs.map(([s, e], i) => (
+          <div
+            key={i}
+            className="cov-fill"
+            style={{ left: `${(s / entry.totalLen) * 100}%`, width: `${((e - s) / entry.totalLen) * 100}%` }}
+          />
+        ))}
+      </div>
+      <div className="frag-entry-sub mono">
+        {entry.src} → {entry.dst} · 首片 t={entry.firstAt}ms · 截止 t={entry.deadline}ms · 结构内存{' '}
+        {structMemoryBytes(entry)}B
       </div>
     </div>
   );

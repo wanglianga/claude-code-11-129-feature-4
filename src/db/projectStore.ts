@@ -119,9 +119,23 @@ function migrate(raw: unknown): Project {
   p.nextFrameNo ??= 1;
   p.nextEventSeq ??= 1;
   p.nextCopyId ??= 1;
+  // 教学分片版本新增的主机配置字段：旧存档补默认值
+  for (const d of p.devices) {
+    if (d.kind !== 'host') continue;
+    d.mtu ??= 64;
+    d.fragStrategy ??= 'slot';
+    d.fragCapacityBytes ??= 512;
+    d.fragTimeoutMs ??= 200;
+  }
   for (const h of Object.values(p.hostRuntime)) {
     h.received ??= [];
     h.linkBusyUntil ??= 0;
+    h.receivedMessages ??= [];
+    h.reassembler ??= { entries: [], tombstones: [], usedBytes: 0 };
+    h.reassembler.entries ??= [];
+    h.reassembler.tombstones ??= [];
+    h.reassembler.usedBytes ??= 0;
+    h.msgSeq ??= {};
   }
   for (const s of Object.values(p.switchRuntime)) {
     s.table ??= [];

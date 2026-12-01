@@ -1,23 +1,36 @@
 import {
   Frame,
+  FragHeader,
   HopRecord,
   HostConfig,
+  HostRuntime,
   InFlightFrame,
   LinkConfig,
   LogEvent,
   LogKind,
   Project,
   QueuedFrame,
+  ReassemblerState,
+  ReassemblyEntry,
   SwitchConfig,
   SwitchRuntime,
 } from './types';
-import { isBroadcast, serializationMs, validateFrameInput } from './validation';
+import {
+  assembleContent,
+  createEntry,
+  fragKey,
+  insertFragment,
+  planFragments,
+  TEACH_HEADER_BYTES,
+  validateFragHeader,
+} from './fragment';
+import { isBroadcast, serializationMs, validateFrameInput, validateMessageInput } from './validation';
 
 /**
  * 二层转发离散事件模拟引擎。
  *
  * 同刻事件顺序（教学约定）：
- *   1. 发送完成（出口发送器释放）与学习项到期
+ *   1. 发送完成（出口发送器释放）、学习项到期、重组超时清退
  *   2. 到达事件，按 帧号 → 设备号 → 端口号 排序处理
  *   3. 启动可发送队列
  *
@@ -25,6 +38,10 @@ import { isBroadcast, serializationMs, validateFrameInput } from './validation';
  *   - shared（共享 FIFO）：整台交换机一个队列、一个发送器，存在队头阻塞；
  *   - per-port（每出口 FIFO）：各出口独立队列、可并发发送；
  *     洪泛副本在入队前原子计入总缓冲，装不下则整帧丢弃。
+ *
+ * 教学分片：主机可把报文拆成教学分片承载在二层帧中（20B 教学头），
+ * 接收端按（源、目的、会话、报文号）重组；同刻先处理到期再处理到达片，
+ * 到期键不得再拼成成功。
  */
 export class Engine {
   constructor(public state: Project) {}
@@ -89,7 +106,7 @@ export class Engine {
     return true;
   }
 
-  /** 下一个事件时刻：发送完成、在途到达、学习项老化三者取最早 */
+  /** 下一个事件时刻：发送完成、在途到达、学习项老化、重组超时四者取最早 */
   nextEventTime(): number | null {
     let t: number | null = null;
     const consider = (x: number) => {
@@ -101,6 +118,9 @@ export class Engine {
       for (const e of rt.table) consider(e.learnedAt + sw.agingMs);
     }
     for (const f of this.state.inFlight) consider(f.arriveAt);
+    for (const id of Object.keys(this.state.hostRuntime)) {
+      for (const e of this.state.hostRuntime[id].reassembler.entries) consider(e.deadline);
+    }
     return t;
   }
 
@@ -119,39 +139,153 @@ export class Engine {
     if (!link) return { ok: false, error: '主机未接线或链路已断开，无法发送' };
 
     const frame: Frame = { frameNo: this.state.nextFrameNo++, ...checked.frame };
-    const peer = this.peerOf(link, hostId, 0);
-    const ser = serializationMs(frame.payloadBytes, link.rateBytesPerMs);
-    const hostRt = this.state.hostRuntime[hostId];
-    // 主机只有一块网卡：连发帧依次序列化，出口占用期间后续帧排队
-    const sentAt = Math.max(this.state.now, hostRt.linkBusyUntil);
-    hostRt.linkBusyUntil = sentAt + ser;
-    const arriveAt = sentAt + ser + link.propagationMs;
-    const copyId = this.nextCopyId();
-    const inFlight: InFlightFrame = {
-      copyId,
-      linkId: link.id,
-      frame,
-      from: { deviceId: hostId, port: 0 },
-      to: { deviceId: peer.deviceId, port: peer.port },
-      sentAt,
-      arriveAt,
-    };
-    this.state.inFlight.push(inFlight);
-    this.state.sentFrames.push({ frame, at: this.state.now, fromHostId: hostId });
+    const emit = this.emitFromHost(host, link, frame);
     this.log('send', `${host.name} 发出帧 #${frame.frameNo}：${frame.src} → ${frame.dst}，载荷 ${frame.payloadBytes}B，预算 ${frame.budget}`, {
       deviceId: hostId,
       frameNo: frame.frameNo,
     });
     this.hop({
       frameNo: frame.frameNo,
-      copyId,
+      copyId: emit.copyId,
       deviceId: hostId,
       inPort: null,
       action: 'send',
       outPorts: [],
-      note: `序列化 ${ser}ms + 传播 ${link.propagationMs}ms，完整帧将于 t=${arriveAt}ms 到达`,
+      note: `序列化 ${emit.ser}ms + 传播 ${link.propagationMs}ms，完整帧将于 t=${emit.arriveAt}ms 到达`,
     });
     return { ok: true, frame };
+  }
+
+  /**
+   * 发送教学分片报文：先取得有效载荷与本次会话唯一报文号，
+   * 按出口 MTU 扣除 20B 教学头分片；reverse=true 时尾片先行（乱序演示）。
+   * 需要拆分而 MTU 装不下合法非尾片时直接拒绝发送。
+   */
+  sendMessage(
+    hostId: string,
+    dst: string,
+    session: number,
+    content: number[],
+    budget: number,
+    reverse = false,
+  ): { ok: true; msgId: number; frames: Frame[] } | { ok: false; error: string } {
+    const host = this.hostCfg(hostId);
+    if (!host) return { ok: false, error: '发送方主机不存在' };
+    const checked = validateMessageInput({ dst, session, content, budget });
+    if (!checked.ok) return { ok: false, error: checked.error };
+    const plan = planFragments(content.length, host.mtu);
+    if (!plan.ok) return { ok: false, error: plan.error };
+    const link = this.linkOnPort(hostId, 0);
+    if (!link) return { ok: false, error: '主机未接线或链路已断开，无法发送' };
+
+    const hostRt = this.state.hostRuntime[hostId];
+    const msgId = hostRt.msgSeq[String(session)] ?? 1;
+    hostRt.msgSeq[String(session)] = msgId + 1;
+
+    const totalLen = content.length;
+    const frags: FragHeader[] = [];
+    let offset = 0;
+    for (const len of plan.chunks) {
+      frags.push({ session, msgId, totalLen, offset, fragLen: len, data: content.slice(offset, offset + len) });
+      offset += len;
+    }
+    // 乱序演示：接收端可能先见尾片，再见头片
+    const ordered = reverse ? [...frags].reverse() : frags;
+    const frames: Frame[] = [];
+    for (const frag of ordered) {
+      const frame: Frame = {
+        frameNo: this.state.nextFrameNo++,
+        src: host.mac,
+        dst: checked.dst,
+        payloadBytes: TEACH_HEADER_BYTES + frag.fragLen,
+        budget,
+        frag,
+      };
+      const emit = this.emitFromHost(host, link, frame);
+      const isLast = frag.offset + frag.fragLen === totalLen;
+      this.log(
+        'frag-send',
+        `${host.name} 发出分片：报文 会话${session}/#${msgId} 偏移 ${frag.offset} 片长 ${frag.fragLen}${isLast ? '（尾片）' : ''}，帧 #${frame.frameNo}（${TEACH_HEADER_BYTES}B 教学头 + ${frag.fragLen}B = ${frame.payloadBytes}B ≤ MTU ${host.mtu}）`,
+        { deviceId: hostId, frameNo: frame.frameNo },
+      );
+      this.hop({
+        frameNo: frame.frameNo,
+        copyId: emit.copyId,
+        deviceId: hostId,
+        inPort: null,
+        action: 'frag-send',
+        outPorts: [],
+        note: `报文 会话${session}/#${msgId} 总长 ${totalLen}B 之 [${frag.offset}, ${frag.offset + frag.fragLen})；序列化 ${emit.ser}ms + 传播 ${link.propagationMs}ms`,
+      });
+      frames.push(frame);
+    }
+    return { ok: true, msgId, frames };
+  }
+
+  /**
+   * 注入手工分片（教学/测试用）：可构造正常发送不会产生的非法字段、
+   * 矛盾重叠或乱序分片，帧仍走真实网卡序列化与链路时序。
+   */
+  injectFragment(
+    hostId: string,
+    dst: string,
+    frag: FragHeader,
+    budget = 8,
+  ): { ok: true; frame: Frame } | { ok: false; error: string } {
+    const host = this.hostCfg(hostId);
+    if (!host) return { ok: false, error: '发送方主机不存在' };
+    const link = this.linkOnPort(hostId, 0);
+    if (!link) return { ok: false, error: '主机未接线或链路已断开，无法发送' };
+    const frame: Frame = {
+      frameNo: this.state.nextFrameNo++,
+      src: host.mac,
+      dst: dst.trim().toLowerCase(),
+      payloadBytes: TEACH_HEADER_BYTES + (Array.isArray(frag.data) ? frag.data.length : 0),
+      budget,
+      frag,
+    };
+    const emit = this.emitFromHost(host, link, frame);
+    this.log(
+      'frag-send',
+      `${host.name} 注入手工分片：报文 会话${frag.session}/#${frag.msgId} 声明偏移 ${frag.offset} 片长 ${frag.fragLen}（实际 ${frag.data?.length ?? 0}B），帧 #${frame.frameNo}`,
+      { deviceId: hostId, frameNo: frame.frameNo },
+    );
+    this.hop({
+      frameNo: frame.frameNo,
+      copyId: emit.copyId,
+      deviceId: hostId,
+      inPort: null,
+      action: 'frag-send',
+      outPorts: [],
+      note: `手工注入分片，接收端将按头部校验、墓碑、容量与覆盖规则处理`,
+    });
+    return { ok: true, frame };
+  }
+
+  /** 主机网卡发送公共路径：单网卡 FIFO，连发帧依次序列化，完整帧到达才处理 */
+  private emitFromHost(
+    host: HostConfig,
+    link: LinkConfig,
+    frame: Frame,
+  ): { copyId: string; ser: number; sentAt: number; arriveAt: number } {
+    const peer = this.peerOf(link, host.id, 0);
+    const ser = serializationMs(frame.payloadBytes, link.rateBytesPerMs);
+    const hostRt = this.state.hostRuntime[host.id];
+    const sentAt = Math.max(this.state.now, hostRt.linkBusyUntil);
+    hostRt.linkBusyUntil = sentAt + ser;
+    const arriveAt = sentAt + ser + link.propagationMs;
+    const copyId = this.nextCopyId();
+    this.state.inFlight.push({
+      copyId,
+      linkId: link.id,
+      frame,
+      from: { deviceId: host.id, port: 0 },
+      to: { deviceId: peer.deviceId, port: peer.port },
+      sentAt,
+      arriveAt,
+    });
+    this.state.sentFrames.push({ frame, at: this.state.now, fromHostId: host.id });
+    return { copyId, ser, sentAt, arriveAt };
   }
 
   /** 拔线 / 重插。拔线丢弃在途帧与该端口排队副本，重插不复活任何帧 */
@@ -227,6 +361,29 @@ export class Engine {
       }
     }
 
+    // 1c. 重组超时清退：同刻先处理到期，再处理到达片 —— 到期键不得再拼成成功
+    for (const host of this.state.devices.filter((d): d is HostConfig => d.kind === 'host')) {
+      const rea = this.state.hostRuntime[host.id].reassembler;
+      const expired = rea.entries.filter((e) => e.deadline <= t);
+      for (const e of expired) {
+        this.removeEntry(rea, e);
+        rea.tombstones.push({
+          key: e.key,
+          src: e.src,
+          dst: e.dst,
+          session: e.session,
+          msgId: e.msgId,
+          outcome: 'timeout',
+          at: t,
+        });
+        this.log(
+          'frag-timeout',
+          `${host.name} 报文 会话${e.session}/#${e.msgId} 重组超时（首片 t=${e.firstAt}ms 起算，截止 t=${e.deadline}ms，已收 ${e.receivedBytes}/${e.totalLen}B），清退并释放 ${e.totalLen}B 逻辑容量`,
+          { deviceId: host.id },
+        );
+      }
+    }
+
     // 2. 到达：按 帧号 → 设备号 → 端口号 排序
     const arrivals = this.state.inFlight
       .filter((f) => f.arriveAt === t)
@@ -273,6 +430,28 @@ export class Engine {
     if (!target) return;
     if (target.kind === 'host') {
       const rt = this.state.hostRuntime[target.id];
+      // 承载教学分片的帧：进入分片头校验与重组流程，不进普通接收档案
+      if (f.frame.frag) {
+        if (f.frame.dst !== target.mac) {
+          this.log('arrive', `${target.name} 观察到分片帧 #${f.frame.frameNo}（目的 ${f.frame.dst} 非本机），不进入重组`, {
+            deviceId: target.id,
+            port: f.to.port,
+            frameNo: f.frame.frameNo,
+          });
+          this.hop({
+            frameNo: f.frame.frameNo,
+            copyId: f.copyId,
+            deviceId: target.id,
+            inPort: f.to.port,
+            action: 'arrive',
+            outPorts: [],
+            note: '分片目的非本机，主机不接纳（重组键含目的地址）',
+          });
+          return;
+        }
+        this.acceptFragment(target, rt, f);
+        return;
+      }
       rt.received.push({ frame: f.frame, at: this.state.now, fromPort: f.to.port });
       this.log('deliver', `${target.name} 完整收到帧 #${f.frame.frameNo}（${f.frame.src} → ${f.frame.dst}，载荷 ${f.frame.payloadBytes}B）`, {
         deviceId: target.id,
@@ -436,6 +615,153 @@ export class Engine {
       outPorts,
       note: `${note}；副本 ${copies.map((c) => c.copyId).join(', ')} 预算统一减 1`,
     });
+  }
+
+  /**
+   * 接收侧分片接纳与重组：
+   *   1. 头部字段校验（范围、8 倍数、与接收字节数一致）；
+   *   2. 墓碑拦截（已完成/已失败键的迟到片直接丢弃）；
+   *   3. 已接纳报文声明总长不得被最后片擅自修改；
+   *   4. 新报文按声明总长计逻辑容量，不足即拒绝，已有报文不驱逐；
+   *   5. 相同范围相同字节重复只记一次，重叠字节不同整份标冲突并清退；
+   *   6. 覆盖恰为 [0, 总长) 时交付应用（仅一次），立即释放逻辑容量。
+   */
+  private acceptFragment(host: HostConfig, rt: HostRuntime, f: InFlightFrame): void {
+    const frame = f.frame;
+    const frag = frame.frag!;
+    const rea = rt.reassembler;
+    const key = fragKey(frame.src, frame.dst, frag.session, frag.msgId);
+    const label = `报文 会话${frag.session}/#${frag.msgId}`;
+    const inPort = f.to.port;
+    const mkHop = (action: LogKind, note: string) =>
+      this.hop({ frameNo: frame.frameNo, copyId: f.copyId, deviceId: host.id, inPort, action, outPorts: [], note });
+
+    // 1. 头部校验：所有字段范围与接收字节数一致才可接纳
+    const invalid = validateFragHeader(frag);
+    if (invalid) {
+      this.log('frag-invalid', `${host.name} 丢弃非法分片（${label}）：${invalid}`, {
+        deviceId: host.id,
+        port: inPort,
+        frameNo: frame.frameNo,
+      });
+      mkHop('frag-invalid', `分片头校验失败：${invalid}`);
+      return;
+    }
+
+    // 2. 墓碑：完成记录与失败墓碑都保留到会话结束，迟到片不得再交付或再拼成
+    const tomb = rea.tombstones.find((x) => x.key === key);
+    if (tomb) {
+      const outcomeText =
+        tomb.outcome === 'delivered' ? '已交付完成记录' : tomb.outcome === 'conflict' ? '冲突失败墓碑' : '超时失败墓碑';
+      this.log('frag-tomb', `${host.name} 迟到片命中${outcomeText}（${label}），丢弃`, {
+        deviceId: host.id,
+        port: inPort,
+        frameNo: frame.frameNo,
+      });
+      mkHop('frag-tomb', `该键已于 t=${tomb.at}ms 留下${outcomeText}，墓碑仅保留身份、保留到会话结束`);
+      return;
+    }
+
+    // 3. 进行中的条目：最后片不得擅自修改先前声明总长
+    let entry = rea.entries.find((e) => e.key === key);
+    if (entry && frag.totalLen !== entry.totalLen) {
+      this.log(
+        'frag-invalid',
+        `${host.name} 丢弃分片（${label}）：声明总长 ${frag.totalLen} 与先前声明的 ${entry.totalLen} 不符，最后片不得擅自修改总长`,
+        { deviceId: host.id, port: inPort, frameNo: frame.frameNo },
+      );
+      mkHop('frag-invalid', `声明总长 ${frag.totalLen} ≠ 先前声明 ${entry.totalLen}，丢弃本片，原条目不变`);
+      return;
+    }
+
+    // 4. 新报文接纳：逻辑容量按声明总长记账（稀疏实现同上限），不足即拒绝，不驱逐已有报文
+    if (!entry) {
+      if (rea.usedBytes + frag.totalLen > host.fragCapacityBytes) {
+        this.log(
+          'frag-reject',
+          `${host.name} 重组逻辑容量不足：${label} 声明总长 ${frag.totalLen}B，已用 ${rea.usedBytes}/${host.fragCapacityBytes}B，拒绝接纳新报文（已有报文不驱逐）`,
+          { deviceId: host.id, port: inPort, frameNo: frame.frameNo },
+        );
+        mkHop('frag-reject', `容量不足拒绝接纳；已有 ${rea.entries.length} 份报文保留`);
+        return;
+      }
+      entry = createEntry(host.fragStrategy, key, frame.src, frame.dst, frag, this.state.now, host.fragTimeoutMs);
+      rea.entries.push(entry);
+      rea.usedBytes += frag.totalLen;
+    }
+
+    // 5. 写入覆盖：相同范围相同字节重复只记一次；重叠字节不同整份标冲突并清退
+    const r = insertFragment(entry, frag);
+    if (r.result === 'conflict') {
+      this.removeEntry(rea, entry);
+      rea.tombstones.push({
+        key,
+        src: entry.src,
+        dst: entry.dst,
+        session: entry.session,
+        msgId: entry.msgId,
+        outcome: 'conflict',
+        at: this.state.now,
+      });
+      this.log(
+        'frag-conflict',
+        `${host.name} ${label} 重叠字节矛盾（偏移 ${frag.offset} 片长 ${frag.fragLen}），整份报文标冲突并清退，释放 ${entry.totalLen}B 逻辑容量`,
+        { deviceId: host.id, port: inPort, frameNo: frame.frameNo },
+      );
+      mkHop('frag-conflict', '重叠部分字节不同：不靠先到或后到覆盖，整份标冲突并清退');
+      return;
+    }
+    if (r.result === 'duplicate') {
+      this.log(
+        'frag-dup',
+        `${host.name} ${label} 偏移 ${frag.offset} 片长 ${frag.fragLen} 与已收完全相同，去重（重复片不延期，截止保持 t=${entry.deadline}ms）`,
+        { deviceId: host.id, port: inPort, frameNo: frame.frameNo },
+      );
+      mkHop('frag-dup', `相同范围相同字节只记一次；超时仍自首片 t=${entry.firstAt}ms 起算`);
+      return;
+    }
+    this.log(
+      'frag-accept',
+      `${host.name} ${label} 接纳偏移 ${frag.offset} 片长 ${frag.fragLen}：新增 ${r.newBytes}B，覆盖 ${entry.receivedBytes}/${entry.totalLen}B（${entry.strategy === 'slot' ? '整槽' : '稀疏'}结构，截止 t=${entry.deadline}ms）`,
+      { deviceId: host.id, port: inPort, frameNo: frame.frameNo },
+    );
+    mkHop('frag-accept', `覆盖 ${entry.receivedBytes}/${entry.totalLen}B，${entry.strategy === 'slot' ? '整槽预留' : '稀疏区段'}`);
+
+    // 6. 覆盖恰为 [0, 总长)：交付应用（仅一次），立即释放逻辑容量并留完成记录
+    if (entry.receivedBytes === entry.totalLen) {
+      const content = assembleContent(entry);
+      rt.receivedMessages.push({
+        src: entry.src,
+        dst: entry.dst,
+        session: entry.session,
+        msgId: entry.msgId,
+        totalLen: entry.totalLen,
+        at: this.state.now,
+        content,
+      });
+      this.removeEntry(rea, entry);
+      rea.tombstones.push({
+        key,
+        src: entry.src,
+        dst: entry.dst,
+        session: entry.session,
+        msgId: entry.msgId,
+        outcome: 'delivered',
+        at: this.state.now,
+      });
+      this.log(
+        'frag-deliver',
+        `${host.name} 重组完成：${label} 总长 ${entry.totalLen}B 交付应用（仅一次），释放 ${entry.totalLen}B 逻辑容量并留完成记录`,
+        { deviceId: host.id, port: inPort, frameNo: frame.frameNo },
+      );
+      mkHop('frag-deliver', `覆盖恰为 [0, ${entry.totalLen})，交付应用；同键迟到片将命中完成记录`);
+    }
+  }
+
+  /** 清退重组条目并立即释放其逻辑容量 */
+  private removeEntry(rea: ReassemblerState, entry: ReassemblyEntry): void {
+    rea.entries = rea.entries.filter((e) => e !== entry);
+    rea.usedBytes -= entry.totalLen;
   }
 
   private learn(

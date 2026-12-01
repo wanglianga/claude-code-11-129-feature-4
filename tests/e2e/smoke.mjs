@@ -157,6 +157,48 @@ if (!(perPort.fast < perPort.slow)) throw new Error('队头阻塞：每出口 FI
 const shared = await holExperiment('shared');
 if (!(shared.fast > shared.slow)) throw new Error('队头阻塞：共享 FIFO 应挡住快出口');
 
+// ---------- 场景⑦ 教学分片与重组（UI 发报文表单 + 乱序尾片先行） ----------
+await loadScenario('frag');
+s = await getState();
+const g1 = host(s, 'H1'), g2 = host(s, 'H2'), g3 = host(s, 'H3');
+if (g1.mtu !== 36) throw new Error('场景⑦：H1 出口 MTU 应为 36');
+await selectDevice(g1.id);
+await page.locator('input[name="msg-dst"]').fill(g2.mac);
+await page.locator('input[name="msg-text"]').fill('abcdefghijklmnopqrstuvwxy'); // 25B → 16+9 两片
+await page.getByRole('button', { name: '发送报文' }).click();
+await sleep(50);
+await runIdle();
+s = await getState();
+let msgs2 = s.project.hostRuntime[g2.id].receivedMessages;
+if (msgs2.length !== 1) throw new Error('场景⑦：应重组交付 1 条报文');
+if (msgs2[0].totalLen !== 25) throw new Error('场景⑦：报文总长应为 25');
+if (String.fromCharCode(...msgs2[0].content) !== 'abcdefghijklmnopqrstuvwxy') throw new Error('场景⑦：报文字节与原报文不一致');
+if (!kinds(s).includes('frag-send') || !kinds(s).includes('frag-accept') || !kinds(s).includes('frag-deliver'))
+  throw new Error('场景⑦：缺少分片发出/接纳/交付日志');
+if (s.project.hostRuntime[g3.id].receivedMessages.length !== 0) throw new Error('场景⑦：H3 目的非本机不应重组');
+if (s.project.hostRuntime[g2.id].reassembler.usedBytes !== 0) throw new Error('场景⑦：交付后逻辑容量应释放为 0');
+if (s.project.hostRuntime[g2.id].reassembler.tombstones.length !== 1) throw new Error('场景⑦：应留下 1 条完成记录');
+await selectDevice(g2.id); // 检视器只渲染选中主机的重组面板
+await sleep(80);
+if ((await page.locator('.tomb-chip').count()) < 1) throw new Error('场景⑦：检视器应渲染完成记录墓碑');
+
+// 乱序（尾片先行）：重新选中 H1（检视器随选中设备重挂载，表单需重填），勾选乱序后再发
+await selectDevice(g1.id);
+await sleep(80);
+await page.locator('input[name="msg-dst"]').fill(g2.mac);
+await page.locator('input[name="msg-reverse"]').check();
+await page.locator('input[name="msg-text"]').fill('ABCDEFGHIJKLMNOPQRSTUVWXY');
+await page.getByRole('button', { name: '发送报文' }).click();
+await sleep(50);
+await runIdle();
+s = await getState();
+msgs2 = s.project.hostRuntime[g2.id].receivedMessages;
+if (msgs2.length !== 2) throw new Error('场景⑦：乱序报文应再交付 1 条');
+if (String.fromCharCode(...msgs2[1].content) !== 'ABCDEFGHIJKLMNOPQRSTUVWXY') throw new Error('场景⑦：乱序报文字节不一致');
+const acceptDetails = s.project.logs.filter((l) => l.kind === 'frag-accept').map((l) => l.detail);
+if (!acceptDetails[2] || !acceptDetails[2].includes('偏移 16')) throw new Error('场景⑦：乱序应先接纳尾片（偏移 16）');
+if (s.project.hostRuntime[g2.id].reassembler.tombstones.length !== 2) throw new Error('场景⑦：应有 2 条完成记录');
+
 // ---------- 拔线：在途帧丢弃、重插不复活 ----------
 await loadScenario('flood');
 s = await getState();
@@ -190,5 +232,5 @@ if (after.project.now !== snapshot.now || after.project.logs.length !== snapshot
 }
 
 if (errors.length) throw new Error('浏览器控制台错误：\n' + errors.join('\n'));
-console.log('SMOKE OK：六场景 + 队头阻塞对照 + 拔线 + IndexedDB 恢复全部通过，无控制台错误');
+console.log('SMOKE OK：七场景（含教学分片与乱序重组）+ 队头阻塞对照 + 拔线 + IndexedDB 恢复全部通过，无控制台错误');
 await page.context().browser().close();

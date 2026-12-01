@@ -121,6 +121,24 @@ function buildHeadOfLine(): Project {
   return p;
 }
 
+/**
+ * 场景 ⑦：教学分片与重组 —— H1 出口 MTU 36（20B 教学头 + 16B 容量），
+ * 25B 报文分为 偏移0/长16 与 偏移16/长9 两片；H3 旁观验证“目的非本机不重组”。
+ */
+function buildFragment(): Project {
+  const p = createProject('场景7-教学分片与重组');
+  const sw = makeSwitch('SW1', 420, 200, { portCount: 4, agingMs: 1000 });
+  const h1 = makeHost('H1', 120, 100, 1);
+  h1.mtu = 36; // 容量 = 36 - 20 = 16B/片
+  const h2 = makeHost('H2', 120, 220, 2);
+  const h3 = makeHost('H3', 120, 340, 3);
+  [sw, h1, h2, h3].forEach((d) => addDevice(p, d));
+  addLink(p, makeLink({ deviceId: h1.id, port: 0 }, { deviceId: sw.id, port: 0 }, RATE, PROP));
+  addLink(p, makeLink({ deviceId: h2.id, port: 0 }, { deviceId: sw.id, port: 1 }, RATE, PROP));
+  addLink(p, makeLink({ deviceId: h3.id, port: 0 }, { deviceId: sw.id, port: 2 }, RATE, PROP));
+  return p;
+}
+
 export const SCENARIOS: ScenarioDef[] = [
   {
     id: 'flood',
@@ -163,5 +181,12 @@ export const SCENARIOS: ScenarioDef[] = [
     title: '附 队头阻塞对照',
     description: '慢出口连排两帧后再向空闲出口发一帧：切换共享/每出口 FIFO 模型，对照队头阻塞与并发结果。',
     build: buildHeadOfLine,
+  },
+  {
+    id: 'frag',
+    title: '⑦ 教学分片与重组',
+    description:
+      'H1 出口 MTU 36（20B 教学头+16B 容量）。向 H2 发 25B 报文：分为 偏移0/长16、偏移16/长9 两片；勾选乱序让尾片先行，H2 仍按 [0,25) 覆盖重组交付。在 H2 检视器观察重组缓冲、覆盖条与墓碑，切换整槽/稀疏结构对照内存。',
+    build: buildFragment,
   },
 ];

@@ -17,6 +17,7 @@ import {
 import { SCENARIOS } from '../sim/presets';
 import {
   DeviceConfig,
+  FragStrategy,
   Frame,
   LinkConfig,
   MacAddress,
@@ -24,7 +25,13 @@ import {
   QueueModel,
   SwitchConfig,
 } from '../sim/types';
-import { macFromIndex, normalizeMac, validateLinkParams, validateTopology } from '../sim/validation';
+import {
+  macFromIndex,
+  normalizeMac,
+  validateFragConfig,
+  validateLinkParams,
+  validateTopology,
+} from '../sim/validation';
 import {
   clearAutosave,
   deleteProject as dbDelete,
@@ -77,13 +84,31 @@ interface LabState {
   cancelLinkStart: () => void;
   toggleLinkConnected: (id: string) => void;
   updateLink: (id: string, patch: Partial<Pick<LinkConfig, 'rateBytesPerMs' | 'propagationMs'>>) => void;
-  updateHost: (id: string, patch: { name?: string; mac?: string }) => void;
+  updateHost: (
+    id: string,
+    patch: {
+      name?: string;
+      mac?: string;
+      mtu?: number;
+      fragStrategy?: FragStrategy;
+      fragCapacityBytes?: number;
+      fragTimeoutMs?: number;
+    },
+  ) => void;
   updateSwitch: (
     id: string,
     patch: Partial<Pick<SwitchConfig, 'name' | 'portCount' | 'bufferCapacity' | 'agingMs' | 'queueModel'>>,
   ) => void;
 
   sendFrame: (hostId: string, dst: string, payloadBytes: number, budget: number) => Frame | null;
+  sendMessage: (
+    hostId: string,
+    dst: string,
+    session: number,
+    text: string,
+    budget: number,
+    reverse: boolean,
+  ) => { msgId: number; fragCount: number } | null;
   step: () => number;
   runUntil: (target: number) => void;
   runIdle: () => void;
@@ -254,6 +279,18 @@ export const useLab = create<LabState>((set, get) => {
         if (dup) return set({ notice: 'MAC 地址与其他主机冲突' });
         d.mac = r.mac as MacAddress;
       }
+      const next = {
+        mtu: patch.mtu ?? d.mtu,
+        fragStrategy: patch.fragStrategy ?? d.fragStrategy,
+        fragCapacityBytes: patch.fragCapacityBytes ?? d.fragCapacityBytes,
+        fragTimeoutMs: patch.fragTimeoutMs ?? d.fragTimeoutMs,
+      };
+      const fragErr = validateFragConfig(next);
+      if (fragErr) return set({ notice: fragErr });
+      d.mtu = next.mtu;
+      d.fragStrategy = next.fragStrategy;
+      d.fragCapacityBytes = next.fragCapacityBytes;
+      d.fragTimeoutMs = next.fragTimeoutMs;
       bump();
     },
 
@@ -293,6 +330,20 @@ export const useLab = create<LabState>((set, get) => {
       }
       bump({ notice: `帧 #${r.frame.frameNo} 已进入发送网卡`, trackedFrameNo: r.frame.frameNo });
       return r.frame;
+    },
+
+    sendMessage: (hostId, dst, session, text, budget, reverse) => {
+      const content = Array.from(new TextEncoder().encode(text));
+      const r = eng().sendMessage(hostId, dst, session, content, budget, reverse);
+      if (!r.ok) {
+        set({ notice: r.error });
+        return null;
+      }
+      bump({
+        notice: `报文 会话${session}/#${r.msgId}（${content.length}B）分为 ${r.frames.length} 片进入发送网卡${reverse ? '（尾片先行）' : ''}`,
+        trackedFrameNo: r.frames[0]?.frameNo ?? null,
+      });
+      return { msgId: r.msgId, fragCount: r.frames.length };
     },
 
     step: () => {

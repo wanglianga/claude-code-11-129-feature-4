@@ -27,7 +27,13 @@ export function createSwitchRuntime(sw: SwitchConfig): SwitchRuntime {
 }
 
 export function createHostRuntime(): HostRuntime {
-  return { received: [], linkBusyUntil: 0 };
+  return {
+    received: [],
+    linkBusyUntil: 0,
+    receivedMessages: [],
+    reassembler: { entries: [], tombstones: [], usedBytes: 0 },
+    msgSeq: {},
+  };
 }
 
 export function createProject(name = '未命名工程'): Project {
@@ -55,7 +61,18 @@ export function cloneProject(p: Project): Project {
 }
 
 export function makeHost(name: string, x: number, y: number, macIndex: number): HostConfig {
-  return { kind: 'host', id: uid('h'), name, mac: macFromIndex(macIndex), x, y };
+  return {
+    kind: 'host',
+    id: uid('h'),
+    name,
+    mac: macFromIndex(macIndex),
+    x,
+    y,
+    mtu: 64,
+    fragStrategy: 'slot',
+    fragCapacityBytes: 512,
+    fragTimeoutMs: 200,
+  };
 }
 
 export function makeSwitch(
